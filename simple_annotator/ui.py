@@ -38,6 +38,7 @@ from PySide6.QtCore import (
     QSortFilterProxyModel,
     Qt,
     QThreadPool,
+    QTimer,
     Signal,
     Slot,
 )
@@ -113,6 +114,12 @@ class MainWindow(QMainWindow):
         self._display_image: np.ndarray | None = None       # Full-res image currently on screen
         self._pan_anchor: tuple[float, float] | None = None # Image coordinate which pan movements are anchored to
         self._last_pan_draw = 0.0                           # For throttling redraws
+
+        self._pending_image: np.ndarray | None = None
+        self._segment_timer = QTimer(self)
+        self._segment_timer.setSingleShot(True)
+        self._segment_timer.setInterval(100)
+        self._segment_timer.timeout.connect(self._start_segmentation)
         
         # === FILE BROWSER =============================================================================================
         self.fs_model = QFileSystemModel()                      # Directories lazily read and exposed as a tree model
@@ -233,13 +240,17 @@ class MainWindow(QMainWindow):
         toolbar.addAction(settings_action)
 
 
+    def closeEvent(self, event: QCloseEvent):
+        self._finish_session()
 
+        # Don't start segmentation if it's about to be abandoned, anything finishing from here on is stale
+        self._segment_timer.stop()
+        self._pending_path = None
 
-    def _on_file_activated(self, index: QModelIndex) -> None:
-        path = Path(self.fs_model.filePath(self.proxy.mapToSource(index)))
-        if path.suffix.lower() not in IMAGE_EXTENSIONS:
-            return
-        self.open_image(path)
+        # Hide the app before it closes so any currently running workers can finish before the app fully shuts down
+        self.hide()
+        self.pool.waitForDone()
+        event.accept()
 
 
     def open_image(self, path: Path) -> None:
@@ -260,11 +271,46 @@ class MainWindow(QMainWindow):
 
         self.tree.viewport().update()
 
-        worker = SegmentWorker(path, image, self.settings.segmenter, self.settings.segmenter_params())
-        worker.signals.finished.connect(self._on_segmented)
-        worker.signals.failed.connect(self._on_segment_failed)
+        self._pending_image = image
+        self._segment_timer.start()
 
-        self.pool.start(worker)
+
+    def _clear_mask(self) -> None:
+        """
+        Clears the mask of any annotations by resetting the class id of every superpixel to 0
+        """
+
+        # No reason to reset a nonexistent session or a mask that doesn't have any annotations yet 
+        if self.session is None or not self.session.annotated:
+            self.statusBar().showMessage("Nothing to clear")
+            return
+
+        # Make the user confirm whether they really want to clear all the annotations, since a clear can't currently be undone
+        answer = QMessageBox.question(
+            self,
+            "Clear Mask",
+            f"Clear all annotations for {self.session.image_path.name}?\nThis cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        # `and` short circuits so session.reset() only gets invoked if the answer is yes
+        if answer == QMessageBox.StandardButton.Yes and self.session.reset():
+            self._show(self._render())
+
+
+    def _current_class(self) -> int:
+        action = self.class_group.checkedAction()
+        return action.data() if action else 0
+
+
+    def _current_path(self) -> Path | None:
+        """
+        Returns either the session's path or _pending_path while segmentation is running - Gets the path to the "current" image
+        """
+        if self.session is not None:
+            return self.session.image_path
+        return self._pending_path
 
 
     def _finish_session(self) -> None:
@@ -292,78 +338,6 @@ class MainWindow(QMainWindow):
             if answer == QMessageBox.StandardButton.Yes:
                 self._try_save(self.session)
 
-
-    def _try_save(self, session: AnnotationSession) -> bool:
-        """Try to save session mask and push up filesystem errors that otherwise die quietly"""
-        try:
-            session.save()
-        except OSError as e:
-            QMessageBox.critical(self, "Save Failed", f"Could not save session {session.mask_path}:\n{e}")
-            return False
-        self.tree.viewport().update()
-        return True
-
-
-    def _show(self, image: np.ndarray) -> None:
-        self._display_image = image
-        if self._image_artist is None:
-            self.axes.clear()
-            self.axes.set_axis_off()
-            self._image_artist = self.axes.imshow(image, interpolation="nearest")
-            self.axes.set_aspect("equal", adjustable="datalim")
-        else:
-            self._update_viewport()
-        self.canvas.draw_idle()
-
-
-    def _update_viewport(self) -> None:
-        """Give the artist only the visible region of the image"""
-        if self._display_image is None or self._image_artist is None:
-            return
-        height, width = self._display_image.shape[:2]
-        x0, x1 = self.axes.get_xlim()
-        y1, y0 = self.axes.get_ylim()  # Inverted for images
-        col0, col1 = max(int(x0), 0), min(int(x1) + 2, width)
-        row0, row1 = max(int(y0), 0), min(int(y1) + 2, height)
-        if col1 <= col0 or row1 <= row0:
-            return  # No part of the image is visible
-        step = max(1, round((col1 - col0) / self.axes.bbox.width), round((row1 - row0) / self.axes.bbox.height))
-        view = self._display_image[row0:row1:step, col0:col1:step]
-        self._image_artist.set_data(view)
-        self._image_artist.set_extent((col0 - 0.5, col0 + view.shape[1] * step - 0.5,
-                                      row0 + view.shape[0] * step - 0.5, row0 - 0.5))
-
-
-    def _on_segmented(self, path: Path, image: np.ndarray, labels: np.ndarray) -> None:
-        if path != self._pending_path:
-            return  # Stale result
-        self._pending_path = None
-        session = AnnotationSession(path, image, labels)
-        self.session = session
-        self._show(self._render())
-        if session.load_warning is not None:
-            QMessageBox.warning(self,
-                                "Mask Not Loaded",
-                                session.load_warning + "\nSaving will overwrite the existing mask.")
-        self.statusBar().showMessage(f"{path.name} - {int(labels.max()) + 1} segments")
-
-
-    def _render(self) -> np.ndarray:
-        assert self.session is not None  # Guarded against everywhere I call it, should never be an issue
-        color = self.settings.boundary_color
-        rgb = (int(color[1:3], 16),
-               int(color[3:5], 16),
-               int(color[5:7], 16))
-        return self.session.render_display(boundary_color=rgb, boundaries=self.borders_action.isChecked())
-
-
-    def _on_segment_failed(self, path: Path, error: str) -> None:
-        if path != self._pending_path:
-            return
-        self._pending_path = None
-        self.statusBar().showMessage(f"Segmentation failed - {path.name} - {error}")
-
-
     def _on_canvas_press(self, event: MouseEvent) -> None:
         if event.xdata is None or event.ydata is None:
             return
@@ -374,34 +348,11 @@ class MainWindow(QMainWindow):
             self._paint(event.xdata, event.ydata, class_index)
 
 
-    def _current_class(self) -> int:
-        action = self.class_group.checkedAction()
-        return action.data() if action else 0
-
-
-    def _paint(self, x: float, y: float, class_index: int) -> None:
-        if self.session is None:
+    def _on_file_activated(self, index: QModelIndex) -> None:
+        path = Path(self.fs_model.filePath(self.proxy.mapToSource(index)))
+        if path.suffix.lower() not in IMAGE_EXTENSIONS:
             return
-        column, row = int(round(x)), int(round(y))
-        height, width = self.session.labels.shape
-        if not (0 <= column < width and 0 <= row < height):
-            return
-        if self.session.assign(column, row, class_index):
-            self._show(self._render())
-
-
-    def _on_scroll(self, event: MouseEvent) -> None:
-        if event.inaxes is not self.axes or event.xdata is None or event.ydata is None:
-            return
-        factor = 1 / 1.2 if event.step > 0 else 1.2
-        x0, x1 = self.axes.get_xlim()
-        y0, y1 = self.axes.get_ylim()
-        self.axes.set_xlim(event.xdata + (x0 - event.xdata) * factor,
-                           event.xdata + (x1 - event.xdata) * factor)
-        self.axes.set_ylim(event.ydata + (y0 - event.ydata) * factor,
-                           event.ydata + (y1 - event.ydata) * factor)
-        self._update_viewport()
-        self.canvas.draw_idle()
+        self.open_image(path)
 
 
     def _on_motion(self, event: MouseEvent) -> None:
@@ -425,56 +376,40 @@ class MainWindow(QMainWindow):
         if event.button == MouseButton.MIDDLE:
             self._pan_anchor = None  # Reset the pan anchor
 
-    def _clear_mask(self) -> None:
-        """
-        Clears the mask of any annotations by resetting the class id of every superpixel to 0
-        """
 
-        # No reason to reset a nonexistent session or a mask that doesn't have any annotations yet 
-        if self.session is None or not self.session.annotated:
-            self.statusBar().showMessage("Nothing to clear")
+    def _on_scroll(self, event: MouseEvent) -> None:
+        if event.inaxes is not self.axes or event.xdata is None or event.ydata is None:
             return
-
-        # Make the user confirm whether they really want to clear all the annotations, since a clear can't currently be undone
-        answer = QMessageBox.question(
-            self,
-            "Clear Mask",
-            f"Clear all annotations for {self.session.image_path.name}?\nThis cannot be undone.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-
-        # `and` short circuits so session.reset() only gets invoked if the answer is yes
-        if answer == QMessageBox.StandardButton.Yes and self.session.reset():
-            self._show(self._render())
+        factor = 1 / 1.2 if event.step > 0 else 1.2
+        x0, x1 = self.axes.get_xlim()
+        y0, y1 = self.axes.get_ylim()
+        self.axes.set_xlim(event.xdata + (x0 - event.xdata) * factor,
+                           event.xdata + (x1 - event.xdata) * factor)
+        self.axes.set_ylim(event.ydata + (y0 - event.ydata) * factor,
+                           event.ydata + (y1 - event.ydata) * factor)
+        self._update_viewport()
+        self.canvas.draw_idle()
 
 
-    def _current_path(self) -> Path | None:
-        """
-        Returns either the session's path or _pending_path while segmentation is running - Gets the path to the "current" image
-        """
-        if self.session is not None:
-            return self.session.image_path
-        return self._pending_path
+    def _on_segmented(self, path: Path, image: np.ndarray, labels: np.ndarray) -> None:
+        if path != self._pending_path:
+            return  # Stale result
+        self._pending_path = None
+        session = AnnotationSession(path, image, labels)
+        self.session = session
+        self._show(self._render())
+        if session.load_warning is not None:
+            QMessageBox.warning(self,
+                                "Mask Not Loaded",
+                                session.load_warning + "\nSaving will overwrite the existing mask.")
+        self.statusBar().showMessage(f"{path.name} - {int(labels.max()) + 1} segments")
 
 
-    def _undo(self) -> None:
-        if self.session is not None and self.session.undo():
-            self._show(self._render())
-
-
-    def _redo(self) -> None:
-        if self.session is not None and self.session.redo():
-            self._show(self._render())
-
-
-    def _save(self) -> None:
-        if self.session is None:
+    def _on_segment_failed(self, path: Path, error: str) -> None:
+        if path != self._pending_path:
             return
-        if self._try_save(self.session):
-            self.statusBar().showMessage(f"Saved {self.session.mask_path}")
-        else:
-            self.statusBar().showMessage(f"Could not save {self.session.mask_path}")
+        self._pending_path = None
+        self.statusBar().showMessage(f"Segmentation failed - {path.name} - {error}")
 
 
     def _open_settings(self) -> None:
@@ -492,12 +427,57 @@ class MainWindow(QMainWindow):
             self._show(self._render())  # Don't re-segment if we just change the color
 
 
+    def _paint(self, x: float, y: float, class_index: int) -> None:
+        if self.session is None:
+            return
+        column, row = int(round(x)), int(round(y))
+        height, width = self.session.labels.shape
+        if not (0 <= column < width and 0 <= row < height):
+            return
+        if self.session.assign(column, row, class_index):
+            self._show(self._render())
+
+
+    def _redo(self) -> None:
+        if self.session is not None and self.session.redo():
+            self._show(self._render())
+
+
+    def _render(self) -> np.ndarray:
+        assert self.session is not None  # Guarded against everywhere I call it, should never be an issue
+        color = self.settings.boundary_color
+        rgb = (int(color[1:3], 16),
+               int(color[3:5], 16),
+               int(color[5:7], 16))
+        return self.session.render_display(boundary_color=rgb, boundaries=self.borders_action.isChecked())
+
+
     def _reset_view(self) -> None:
         if self._display_image is None:
             return
         height, width = self._display_image.shape[:2]
         self.axes.set_xlim(-0.5, width - 0.5)
         self.axes.set_ylim(height - 0.5, -0.5)  # Inverted for images
+        self._update_viewport()
+        self.canvas.draw_idle()
+
+
+    def _save(self) -> None:
+        if self.session is None:
+            return
+        if self._try_save(self.session):
+            self.statusBar().showMessage(f"Saved {self.session.mask_path}")
+        else:
+            self.statusBar().showMessage(f"Could not save {self.session.mask_path}")
+
+
+    def _show(self, image: np.ndarray) -> None:
+        self._display_image = image
+        if self._image_artist is None:
+            self.axes.clear()
+            self.axes.set_axis_off()
+            self._image_artist = self.axes.imshow(image, interpolation="nearest")
+            self.axes.set_aspect("equal", adjustable="datalim")
         self._update_viewport()
         self.canvas.draw_idle()
 
@@ -514,6 +494,20 @@ class MainWindow(QMainWindow):
             "Annotation Progress",
             f"{folder.name}: {done} of {total} images annotated ({done / total:.0%})",
         )
+
+
+    def _start_segmentation(self) -> None:
+        """
+        Start the segmentation worker.
+        """
+        path, image = self._pending_path, self._pending_image
+        self._pending_image = None
+        if path is None or image is None:
+            return
+        worker = SegmentWorker(path, image, self.settings.segmenter, self.settings.segmenter_params())
+        worker.signals.finished.connect(self._on_segmented)
+        worker.signals.failed.connect(self._on_segment_failed)
+        self.pool.start(worker)
 
 
     def _step_image(self, offset: int) -> None:
@@ -542,16 +536,47 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Already at the " + ("last" if offset > 0 else "first") + " image")
             return
         self.open_image(images[target])
-        
+
+
+    def _try_save(self, session: AnnotationSession) -> bool:
+        """
+        Try to save session mask and push up filesystem errors that otherwise die quietly
+        """
+        try:
+            session.save()
+        except OSError as e:
+            QMessageBox.critical(self, "Save Failed", f"Could not save session {session.mask_path}:\n{e}")
+            return False
+        self.tree.viewport().update()
+        return True
+
+
+    def _undo(self) -> None:
+        if self.session is not None and self.session.undo():
+            self._show(self._render())
+
+
+    def _update_viewport(self) -> None:
+        """Give the artist only the visible region of the image"""
+        if self._display_image is None or self._image_artist is None:
+            return
+        height, width = self._display_image.shape[:2]
+        x0, x1 = self.axes.get_xlim()
+        y1, y0 = self.axes.get_ylim()  # Inverted for images
+        col0, col1 = max(int(x0), 0), min(int(x1) + 2, width)
+        row0, row1 = max(int(y0), 0), min(int(y1) + 2, height)
+        if col1 <= col0 or row1 <= row0:
+            return  # No part of the image is visible
+        step = max(1, round((col1 - col0) / self.axes.bbox.width), round((row1 - row0) / self.axes.bbox.height))
+        view = self._display_image[row0:row1:step, col0:col1:step]
+        self._image_artist.set_data(view)
+        self._image_artist.set_extent((col0 - 0.5, col0 + view.shape[1] * step - 0.5,
+                                      row0 + view.shape[0] * step - 0.5, row0 - 0.5))
+
 
     def _toggle_borders(self) -> None:
         if self.session is not None:
             self._show(self._render())
-
-
-    def closeEvent(self, event: QCloseEvent):
-        self._finish_session()
-        event.accept()
 
 
 class ImageDirProxy(QSortFilterProxyModel):
@@ -603,9 +628,9 @@ class ImageDirProxy(QSortFilterProxyModel):
 
 
 class SegmentWorker(QRunnable):
-    """Runs a segmenter on a background thread and signals resulting labels"""
-
-
+    """
+    Runs a segmenter on a background thread and signals resulting labels
+    """
     class Signals(QObject):
         finished = Signal(Path, np.ndarray, np.ndarray)  # path, img, lbl
         failed = Signal(Path, str)
@@ -631,9 +656,9 @@ class SegmentWorker(QRunnable):
 
 
 class SettingsDialog(QDialog):
-    """Edit segmenter choice and its parameters (determined by segmenter parameter metadata)"""
-
-
+    """
+    Edit segmenter choice and its parameters (determined by segmenter parameter metadata)
+    """
     def __init__(self, settings: config.Settings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Segmentation Settings")
